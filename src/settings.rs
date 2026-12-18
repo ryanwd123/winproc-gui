@@ -42,12 +42,22 @@ pub struct Settings {
     pub heat_bars: bool,
     pub compact_summary: bool,
     pub tree_view: bool,
+    /// Lowercase names the watch table's tree stops at when adding parents.
+    pub tree_parents_stop: Vec<String>,
     pub hardware_rendering: bool,
     pub history: usize,
     pub fahrenheit: bool,
 }
 
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+
+/// Processes that start nearly everything, so showing them as a parent says nothing.
+const DEFAULT_PARENTS_STOP: &str =
+    "explorer.exe, sihost.exe, svchost.exe, services.exe, wininit.exe, winlogon.exe, csrss.exe, smss.exe, System";
+
+fn parse_names(s: &str) -> Vec<String> {
+    s.split(',').map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()).collect()
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -67,6 +77,7 @@ impl Default for Settings {
             heat_bars: true,
             compact_summary: false,
             tree_view: false,
+            tree_parents_stop: parse_names(DEFAULT_PARENTS_STOP),
             hardware_rendering: true,
             history: 60,
             fahrenheit: false,
@@ -123,6 +134,7 @@ impl Settings {
             "heat_bars" => self.heat_bars = b.unwrap_or(self.heat_bars),
             "compact_summary" => self.compact_summary = b.unwrap_or(self.compact_summary),
             "tree_view" => self.tree_view = b.unwrap_or(self.tree_view),
+            "tree_parents_stop" => self.tree_parents_stop = parse_names(v),
             "fahrenheit" => self.fahrenheit = b.unwrap_or(self.fahrenheit),
             "hardware_rendering" => self.hardware_rendering = b.unwrap_or(self.hardware_rendering),
             "history" => {
@@ -200,6 +212,11 @@ impl Settings {
             "Show the process tables as trees: children under the process that started\nthem. A collapsed process shows the totals of everything under it\n(Ctrl+Shift+T toggles; Left / Right collapse and expand).",
             "tree_view",
             yn(self.tree_view),
+        );
+        put(
+            "In the tree view, the watch table also shows the parents of the processes\nthat match (dimmed), up to but not including one of these. They start\nnearly everything, so they would only add noise. Leave empty to show every parent.",
+            "tree_parents_stop",
+            self.tree_parents_stop.join(", "),
         );
         put(
             "Draw with the GPU. Uses about a third of the idle CPU of software drawing,\nbut starts about 80 ms slower and uses about 20-35 MB more memory. Set to\nfalse for software drawing. Windows falls back to software drawing on its\nown when no GPU is available. Takes effect on restart.",

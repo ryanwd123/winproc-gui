@@ -81,6 +81,8 @@ struct TreeInfo {
     /// How many processes are under this one (children, their children, ...).
     below: u32,
     collapsed: bool,
+    /// Shown only as the parent of a watched process; does not match the search.
+    context: bool,
     /// This process plus everything under it; None when nothing is.
     total: Option<Proc>,
 }
@@ -203,6 +205,9 @@ pub struct App {
     temps_visible: usize,
     watch: Table,
     all: Table,
+    /// The processes the watch search matches (with children if watched), as
+    /// indices into the snapshot. The watch table can also hold their parents.
+    matched: Vec<usize>,
     /// Collapsed processes in the tree view, by (PID, create time).
     collapsed: HashSet<(u32, u64)>,
     watch_height: f32,
@@ -285,7 +290,14 @@ fn order(s: &SortState, a: &Proc, b: &Proc) -> Ordering {
 /// Lays out `set` (indices into `procs`) as a tree: each process under its
 /// parent, brothers and sisters sorted by their totals, so sorting by memory puts
 /// the program using the most at the top. Returns the rows and their tree entries.
-fn tree_rows(procs: &[Proc], set: &[usize], s: &SortState, collapsed: &HashSet<(u32, u64)>) -> (Vec<usize>, Vec<TreeInfo>) {
+/// `context` marks (by index into `procs`) processes shown only as parents.
+fn tree_rows(
+    procs: &[Proc],
+    set: &[usize],
+    s: &SortState,
+    collapsed: &HashSet<(u32, u64)>,
+    context: &[bool],
+) -> (Vec<usize>, Vec<TreeInfo>) {
     let ids: Vec<(u32, u32, u64)> = set.iter().map(|&i| (procs[i].pid, procs[i].ppid, procs[i].create_time)).collect();
     let mut f = tree::forest(&ids);
     let mut totals: Vec<Option<Proc>> = vec![None; set.len()];
@@ -318,6 +330,7 @@ fn tree_rows(procs: &[Proc], set: &[usize], s: &SortState, collapsed: &HashSet<(
             depth: r.depth,
             below: below[r.index],
             collapsed: is_collapsed(r.index),
+            context: context.get(set[r.index]).copied().unwrap_or(false),
             total: totals[r.index].take(),
         })
         .collect();
@@ -379,6 +392,7 @@ impl App {
             temps_visible: 1,
             watch: Table::new(state.watch_sort.clone()),
             all: Table::new(state.all_sort.clone()),
+            matched: Vec::new(),
             collapsed: HashSet::new(),
             watch_height: state.watch_height,
             overlay: Overlay::None,
@@ -524,13 +538,21 @@ impl App {
         let base = (0..procs.len()).filter(|&i| show_idle || procs[i].pid != 0);
 
         let mut watched: Vec<usize> = Vec::new();
+        // In the tree view, the parents of matches (shown dimmed).
+        let mut context: Vec<bool> = Vec::new();
+        self.matched.clear();
         if !self.query.is_empty() {
             let mut hit: Vec<bool> = procs.iter().map(|p| self.query.matches(&p.info.name_lower, p.pid)).collect();
+            let tree: Vec<(u32, u32, u64)> = procs.iter().map(|p| (p.pid, p.ppid, p.create_time)).collect();
             if self.settings.watch_children {
-                let tree: Vec<(u32, u32, u64)> = procs.iter().map(|p| (p.pid, p.ppid, p.create_time)).collect();
                 search::add_children(&tree, &mut hit);
             }
-            watched = base.clone().filter(|&i| hit[i]).collect();
+            self.matched = base.clone().filter(|&i| hit[i]).collect();
+            if self.settings.tree_view {
+                let stop = &self.settings.tree_parents_stop;
+                context = search::ancestors(&tree, &hit, |i| search::name_in(&procs[i].info.name_lower, stop));
+            }
+            watched = base.clone().filter(|&i| hit[i] || context.get(i).copied().unwrap_or(false)).collect();
         }
         // The watch view does not keep the all-processes table up to date.
         let full = self.view == View::Main;
@@ -544,9 +566,9 @@ impl App {
         }
         let collapsed = &self.collapsed;
         let mut all = all;
-        for (t, rows, live) in [(&mut self.watch, &mut watched, true), (&mut self.all, &mut all, full)] {
+        for (t, rows, live, ctx) in [(&mut self.watch, &mut watched, true, &context[..]), (&mut self.all, &mut all, full, &[][..])] {
             if tree_view {
-                let (order, info) = tree_rows(procs, rows, &t.sort, collapsed);
+                let (order, info) = tree_rows(procs, rows, &t.sort, collapsed, ctx);
                 t.rows = order;
                 t.tree = info;
             } else {
@@ -677,7 +699,11 @@ impl App {
     fn sync_filter(&mut self) {
         let filter = match self.view {
             View::Main => None,
-            View::Watch => Some(sampler::Filter { query: self.query.clone(), children: self.settings.watch_children }),
+            View::Watch => Some(sampler::Filter {
+                query: self.query.clone(),
+                children: self.settings.watch_children,
+                parents: self.settings.tree_view.then(|| self.settings.tree_parents_stop.clone()),
+            }),
             // Processes are not sampled at all; keep the filter for coming back.
             View::Temps => self.sent_filter.clone(),
         };
@@ -1342,7 +1368,7 @@ impl App {
         let count = if self.query.is_empty() {
             String::new()
         } else {
-            match self.watch.rows.len() {
+            match self.matched.len() {
                 1 => "1 process".to_string(),
                 n => format!("{n} processes"),
             }
@@ -1505,7 +1531,7 @@ impl App {
                     }
                     let nr = Rect::new(x0 + gw, y, (cr.right() - x0 - gw).max(0.0), l.row_h);
                     let name = &p.info.name;
-                    g.text(name, nr, Font::Normal, text_c, Align::Left);
+                    g.text(name, nr, Font::Normal, if n.context { dim } else { text_c }, Align::Left);
                     if n.collapsed {
                         let nw = g.measure(name, Font::Normal);
                         let more = format!("+{}", n.below);
@@ -2157,7 +2183,9 @@ impl App {
             KillWatched if self.view == View::Temps => self.flash("Not in the temperatures view", true),
             KillWatched => {
                 let targets: Vec<Target> = match &self.snap {
-                    Some(s) => self.watch.rows.iter().map(|&i| Self::target(&s.procs[i])).collect(),
+                    // Matches only: never the parents the tree view adds, and also
+                    // the ones hidden under a collapsed row.
+                    Some(s) => self.matched.iter().map(|&i| Self::target(&s.procs[i])).collect(),
                     None => Vec::new(),
                 };
                 if targets.is_empty() {
@@ -2272,6 +2300,7 @@ impl App {
                 self.settings.tree_view = !self.settings.tree_view;
                 let v = self.settings.tree_view.to_string();
                 self.save_setting("tree_view", &v);
+                self.sync_filter();
                 self.rebuild();
                 for w in [Which::Watch, Which::All] {
                     let t = self.table_mut(w);

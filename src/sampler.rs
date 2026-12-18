@@ -50,6 +50,8 @@ impl ProcInfo {
 pub struct Filter {
     pub query: Query,
     pub children: bool,
+    /// Also the parents of matches (the tree view), up to one of these names.
+    pub parents: Option<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -610,6 +612,13 @@ impl Sampler {
             if f.children {
                 let tree: Vec<(u32, u32, u64)> = self.light.iter().map(|l| (l.pid, l.ppid, l.create)).collect();
                 search::add_children(&tree, &mut hit);
+            }
+            if let Some(stop) = &f.parents {
+                let tree: Vec<(u32, u32, u64)> = self.light.iter().map(|l| (l.pid, l.ppid, l.create)).collect();
+                let up = search::ancestors(&tree, &hit, |i| search::name_in(&self.light[i].info.name_lower, stop));
+                for (h, u) in hit.iter_mut().zip(up) {
+                    *h |= u;
+                }
             }
             hit
         });

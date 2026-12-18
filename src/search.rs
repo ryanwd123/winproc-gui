@@ -139,6 +139,41 @@ pub fn add_children(procs: &[(u32, u32, u64)], hit: &mut [bool]) {
     }
 }
 
+/// The parents, grandparents, ... of the marked processes, for showing them in
+/// the tree view. Climbing stops below a process for which `stop` is true (such as
+/// explorer.exe, which started nearly everything); that one is not included.
+/// Returns the added processes, which are not marked themselves.
+pub fn ancestors(procs: &[(u32, u32, u64)], hit: &[bool], stop: impl Fn(usize) -> bool) -> Vec<bool> {
+    let mut add = vec![false; procs.len()];
+    if !hit.iter().any(|&h| h) {
+        return add;
+    }
+    let by_pid: std::collections::HashMap<u32, usize> =
+        procs.iter().enumerate().map(|(i, p)| (p.0, i)).collect();
+    for i in (0..procs.len()).filter(|&i| hit[i]) {
+        let mut cur = i;
+        for _ in 0..64 {
+            let (_, ppid, created) = procs[cur];
+            let Some(&parent) = by_pid.get(&ppid) else { break };
+            if parent == cur || procs[parent].2 > created || stop(parent) {
+                break;
+            }
+            if hit[parent] || std::mem::replace(&mut add[parent], true) {
+                // Already on the way up from another process.
+                break;
+            }
+            cur = parent;
+        }
+    }
+    add
+}
+
+/// Whether `name` (lowercase) is one of `list` (lowercase), with or without ".exe".
+pub fn name_in(name: &str, list: &[String]) -> bool {
+    let n = name.strip_suffix(".exe").unwrap_or(name);
+    list.iter().any(|s| s.strip_suffix(".exe").unwrap_or(s) == n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +218,29 @@ mod tests {
         let mut hit = [true, false, false, false, false];
         add_children(&procs, &mut hit);
         assert_eq!(hit, [true, true, true, false, false]);
+    }
+
+    #[test]
+    fn parents_up_to_the_stop() {
+        // explorer(1) -> terminal(2) -> pwsh(3) -> python(4); terminal -> conhost(5);
+        // 6 claims parent 3 but is older (PID reused).
+        let procs = [(1, 0, 10), (2, 1, 20), (3, 2, 30), (4, 3, 40), (5, 2, 25), (6, 3, 15)];
+        let stop = |i: usize| i == 0;
+        let add = ancestors(&procs, &[false, false, false, true, false, false], stop);
+        assert_eq!(add, [false, true, true, false, false, false]);
+        assert_eq!(ancestors(&procs, &[false, false, false, false, false, true], stop), [false; 6]);
+        // A matched parent ends the climb.
+        let add = ancestors(&procs, &[false, false, true, true, false, false], stop);
+        assert_eq!(add, [false, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn names_with_or_without_exe() {
+        let list = vec!["explorer.exe".to_string(), "system".to_string()];
+        assert!(name_in("explorer.exe", &list));
+        assert!(name_in("system", &list));
+        assert!(name_in("system.exe", &list));
+        assert!(!name_in("explorer2.exe", &list));
     }
 
     #[test]
