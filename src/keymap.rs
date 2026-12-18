@@ -53,6 +53,12 @@ pub enum Action {
     ToggleGpu,
     ToggleHeat,
     ToggleCompact,
+    ToggleTree,
+    Collapse,
+    Expand,
+    ToggleCollapse,
+    CollapseAll,
+    ExpandAll,
     TempUnit,
     RestartAdmin,
     WriteKeymap,
@@ -139,6 +145,12 @@ pub fn bindings() -> Vec<Binding> {
     add(g, "toggle_gpu", "Toggle GPU sampling", ToggleGpu, "");
     add(g, "toggle_heat", "Toggle CPU / GPU bars", ToggleHeat, "");
     add(g, "toggle_compact", "Toggle compact summary (text only, no graphs)", ToggleCompact, "Alt+S");
+    add(g, "tree_view", "Toggle tree view (children under their parents, with totals)", ToggleTree, "Ctrl+Shift+T");
+    add(g, "collapse", "Tree: collapse, or go to the parent", Collapse, "Left");
+    add(g, "expand", "Tree: expand, or go to the first child", Expand, "Right");
+    add(g, "toggle_collapse", "Tree: collapse / expand the selected process", ToggleCollapse, "Space");
+    add(g, "collapse_all", "Tree: collapse all", CollapseAll, "Ctrl+Left");
+    add(g, "expand_all", "Tree: expand all", ExpandAll, "Ctrl+Right");
     add(g, "temp_unit", "Toggle temperatures in °C / °F", TempUnit, "");
 
     let g = "Sorting";

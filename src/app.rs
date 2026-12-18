@@ -1,6 +1,7 @@
 //! The window's state, layout, painting, input and commands.
 
-use std::collections::VecDeque;
+use std::cmp::Ordering;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -22,6 +23,7 @@ use crate::settings::{self, CpuMode, Settings, SortState, State, ThemeChoice};
 use crate::temps::{Kind, Sensor};
 use crate::textbox::TextBox;
 use crate::theme::{self, Theme};
+use crate::tree;
 
 pub const WM_APP_SNAPSHOT: u32 = WM_APP + 1;
 const TIMER_STATUS: usize = 1;
@@ -73,9 +75,21 @@ enum Which {
     All,
 }
 
+/// Where a row sits in the tree view.
+struct TreeInfo {
+    depth: u16,
+    /// How many processes are under this one (children, their children, ...).
+    below: u32,
+    collapsed: bool,
+    /// This process plus everything under it; None when nothing is.
+    total: Option<Proc>,
+}
+
 struct Table {
     /// Indices into the snapshot's processes, in display order.
     rows: Vec<usize>,
+    /// In the tree view, one entry per row; empty otherwise.
+    tree: Vec<TreeInfo>,
     sel: Option<(u32, u64)>,
     /// The selected row's index, kept when the process exits so keys continue from there.
     sel_idx: usize,
@@ -86,7 +100,7 @@ struct Table {
 
 impl Table {
     fn new(sort: SortState) -> Table {
-        Table { rows: Vec::new(), sel: None, sel_idx: 0, scroll: 0, sort, visible: 1 }
+        Table { rows: Vec::new(), tree: Vec::new(), sel: None, sel_idx: 0, scroll: 0, sort, visible: 1 }
     }
 
     fn clamp_scroll(&mut self) {
@@ -189,6 +203,8 @@ pub struct App {
     temps_visible: usize,
     watch: Table,
     all: Table,
+    /// Collapsed processes in the tree view, by (PID, create time).
+    collapsed: HashSet<(u32, u64)>,
     watch_height: f32,
     overlay: Overlay,
     graphs: History,
@@ -259,6 +275,55 @@ fn fuzzy(q: &str, s: &str) -> Option<i32> {
     Some(500 - gaps)
 }
 
+/// The table order for a sort: by the column, then name, then PID.
+fn order(s: &SortState, a: &Proc, b: &Proc) -> Ordering {
+    let o = s.col.cmp(a, b);
+    let o = if s.desc { o.reverse() } else { o };
+    o.then_with(|| a.info.name_lower.cmp(&b.info.name_lower)).then(a.pid.cmp(&b.pid))
+}
+
+/// Lays out `set` (indices into `procs`) as a tree: each process under its
+/// parent, brothers and sisters sorted by their totals, so sorting by memory puts
+/// the program using the most at the top. Returns the rows and their tree entries.
+fn tree_rows(procs: &[Proc], set: &[usize], s: &SortState, collapsed: &HashSet<(u32, u64)>) -> (Vec<usize>, Vec<TreeInfo>) {
+    let ids: Vec<(u32, u32, u64)> = set.iter().map(|&i| (procs[i].pid, procs[i].ppid, procs[i].create_time)).collect();
+    let mut f = tree::forest(&ids);
+    let mut totals: Vec<Option<Proc>> = vec![None; set.len()];
+    let mut below = vec![0u32; set.len()];
+    for &i in &f.post {
+        if f.kids[i].is_empty() {
+            continue;
+        }
+        let mut t = procs[set[i]].clone();
+        for &k in &f.kids[i] {
+            t.add(totals[k].as_ref().unwrap_or(&procs[set[k]]));
+            below[i] += 1 + below[k];
+        }
+        totals[i] = Some(t);
+    }
+    {
+        let key = |i: usize| totals[i].as_ref().unwrap_or(&procs[set[i]]);
+        let cmp = |a: &usize, b: &usize| order(s, key(*a), key(*b));
+        f.roots.sort_by(cmp);
+        for k in f.kids.iter_mut() {
+            k.sort_by(cmp);
+        }
+    }
+    let is_collapsed = |i: usize| below[i] > 0 && collapsed.contains(&(procs[set[i]].pid, procs[set[i]].create_time));
+    let flat = tree::flatten(&f, is_collapsed);
+    let rows = flat.iter().map(|r| set[r.index]).collect();
+    let info = flat
+        .iter()
+        .map(|r| TreeInfo {
+            depth: r.depth,
+            below: below[r.index],
+            collapsed: is_collapsed(r.index),
+            total: totals[r.index].take(),
+        })
+        .collect();
+    (rows, info)
+}
+
 impl App {
     pub fn new(hwnd: HWND, dpi: f32) -> Box<App> {
         let settings = Settings::load();
@@ -314,6 +379,7 @@ impl App {
             temps_visible: 1,
             watch: Table::new(state.watch_sort.clone()),
             all: Table::new(state.all_sort.clone()),
+            collapsed: HashSet::new(),
             watch_height: state.watch_height,
             overlay: Overlay::None,
             graphs: History::default(),
@@ -470,26 +536,48 @@ impl App {
         let full = self.view == View::Main;
         let all: Vec<usize> = if full { base.collect() } else { Vec::new() };
 
-        fn sort(rows: &mut [usize], procs: &[Proc], s: &SortState) {
-            rows.sort_by(|&a, &b| {
-                let (pa, pb) = (&procs[a], &procs[b]);
-                let o = s.col.cmp(pa, pb);
-                let o = if s.desc { o.reverse() } else { o };
-                o.then_with(|| pa.info.name_lower.cmp(&pb.info.name_lower)).then(pa.pid.cmp(&pb.pid))
-            });
+        let tree_view = self.settings.tree_view;
+        if tree_view && !snap.filtered {
+            // Forget collapsed processes that have exited.
+            let alive: HashSet<(u32, u64)> = procs.iter().map(|p| (p.pid, p.create_time)).collect();
+            self.collapsed.retain(|id| alive.contains(id));
         }
-        sort(&mut watched, procs, &self.watch.sort);
+        let collapsed = &self.collapsed;
         let mut all = all;
-        sort(&mut all, procs, &self.all.sort);
-
-        for (t, rows, live) in [(&mut self.watch, watched, true), (&mut self.all, all, full)] {
-            t.rows = rows;
+        for (t, rows, live) in [(&mut self.watch, &mut watched, true), (&mut self.all, &mut all, full)] {
+            if tree_view {
+                let (order, info) = tree_rows(procs, rows, &t.sort, collapsed);
+                t.rows = order;
+                t.tree = info;
+            } else {
+                rows.sort_by(|&a, &b| order(&t.sort, &procs[a], &procs[b]));
+                t.rows = std::mem::take(rows);
+                t.tree = Vec::new();
+            }
             // A hidden table keeps its selection for when it is shown again.
             if !live {
                 continue;
             }
             if let Some(sel) = t.sel {
-                match t.rows.iter().position(|&i| (procs[i].pid, procs[i].create_time) == sel) {
+                let find = |id: (u32, u64)| t.rows.iter().position(|&i| (procs[i].pid, procs[i].create_time) == id);
+                let mut found = find(sel);
+                if found.is_none() && tree_view {
+                    // Hidden under a collapsed parent: select the nearest one shown.
+                    let mut cur = procs.iter().find(|p| (p.pid, p.create_time) == sel);
+                    for _ in 0..64 {
+                        let Some(c) = cur else { break };
+                        let parent = procs.iter().find(|p| p.pid == c.ppid && p.pid != c.pid && p.create_time <= c.create_time);
+                        if let Some(p) = parent
+                            && let Some(i) = find((p.pid, p.create_time))
+                        {
+                            t.sel = Some((p.pid, p.create_time));
+                            found = Some(i);
+                            break;
+                        }
+                        cur = parent;
+                    }
+                }
+                match found {
                     Some(i) => t.sel_idx = i,
                     // Gone: select nothing rather than whatever moved into its row.
                     None => t.sel = None,
@@ -497,6 +585,35 @@ impl App {
             }
             t.clamp_scroll();
         }
+    }
+
+    /// The values a row shows: in the tree view, a collapsed process shows the
+    /// totals of everything under it.
+    fn shown<'a>(&'a self, w: Which, row: usize, p: &'a Proc) -> &'a Proc {
+        match self.table(w).tree.get(row) {
+            Some(TreeInfo { collapsed: true, total: Some(t), .. }) => t,
+            _ => p,
+        }
+    }
+
+    /// Collapses (true) or expands (false) a process in the tree view.
+    fn set_collapsed(&mut self, id: (u32, u64), collapse: bool) {
+        let changed = if collapse { self.collapsed.insert(id) } else { self.collapsed.remove(&id) };
+        if changed {
+            self.rebuild();
+            let w = self.active();
+            let t = self.table_mut(w);
+            if t.sel.is_some() {
+                t.reveal();
+            }
+        }
+    }
+
+    /// The tree entry of the selected row, when the tree view is on.
+    fn selected_tree(&self) -> Option<(&Proc, &TreeInfo)> {
+        let p = self.selected()?;
+        let t = self.table(self.active());
+        Some((p, t.tree.get(t.sel_idx)?))
     }
 
     fn table(&self, w: Which) -> &Table {
@@ -1280,7 +1397,8 @@ impl App {
         }
         let n = self.all.rows.len();
         let dir = if self.all.sort.desc { "▼" } else { "▲" };
-        let label = format!("All processes · {n} · sorted by {} {dir}", self.all.sort.col.title());
+        let tree = if self.settings.tree_view { " · tree" } else { "" };
+        let label = format!("All processes · {n}{tree} · sorted by {} {dir}", self.all.sort.col.title());
         let focused = self.focus == Focus::All;
         g.text(&label, Rect::new(r.x + 2.0, r.y, r.w / 2.0 - 24.0, r.h), Font::Small, if focused { t.accent } else { t.text_dim }, Align::Left);
         if let Some(s) = &self.snap {
@@ -1350,7 +1468,8 @@ impl App {
         for i in 0..=table.visible {
             let idx = table.scroll + i;
             let Some(&pi) = table.rows.get(idx) else { break };
-            let p = &snap.procs[pi];
+            let p = self.shown(which, idx, &snap.procs[pi]);
+            let node = table.tree.get(idx);
             let y = rows_area.y + i as f32 * l.row_h;
             let rr = Rect::new(r.x, y, body_w, l.row_h);
             let selected = table.sel.is_some() && table.sel_idx == idx;
@@ -1372,6 +1491,29 @@ impl App {
                         g.fill(Rect::new(r.x + x + w - 2.0 - bw, y + 3.0, bw, l.row_h - 6.0), alpha(t.heat, 0.30));
                     }
                 }
+                let dim = if selected && focused { text_c } else { t.text_dim };
+                if c == Col::Name
+                    && let Some(n) = node
+                {
+                    // Indent, a ▾ / ▸ for processes with children, and how many a
+                    // collapsed one hides.
+                    let (gx, gw) = self.tree_glyph(n.depth);
+                    let x0 = cr.x + gx;
+                    if n.below > 0 {
+                        let glyph = if n.collapsed { "▸" } else { "▾" };
+                        g.text(glyph, Rect::new(x0, y, gw, l.row_h), Font::Normal, dim, Align::Left);
+                    }
+                    let nr = Rect::new(x0 + gw, y, (cr.right() - x0 - gw).max(0.0), l.row_h);
+                    let name = &p.info.name;
+                    g.text(name, nr, Font::Normal, text_c, Align::Left);
+                    if n.collapsed {
+                        let nw = g.measure(name, Font::Normal);
+                        let more = format!("+{}", n.below);
+                        let mr = Rect::new(nr.x + nw + 6.0, y, (nr.w - nw - 6.0).max(0.0), l.row_h);
+                        g.text(&more, mr, Font::Small, dim, Align::Left);
+                    }
+                    continue;
+                }
                 let s = c.text(p, scale, now);
                 let color = if c.is_zero(p) && !(selected && focused) { t.text_dim } else { text_c };
                 g.text(&s, cr, Font::Normal, color, if c.right_aligned() { Align::Right } else { Align::Left });
@@ -1384,11 +1526,13 @@ impl App {
             let tr = Rect::new(r.x, y, body_w, totals_h);
             g.fill(tr, t.panel);
             g.hline(r.x, r.x + body_w, y, t.border);
-            let ps: Vec<&Proc> = table.rows.iter().map(|&i| &snap.procs[i]).collect();
+            // Collapsed rows already hold their hidden processes' totals.
+            let ps: Vec<&Proc> = table.rows.iter().enumerate().map(|(row, &i)| self.shown(which, row, &snap.procs[i])).collect();
+            let hidden: u32 = table.tree.iter().filter(|n| n.collapsed).map(|n| n.below).sum();
             for &(c, x, w) in &cols {
                 let cr = Rect::new(r.x + x + cell_pad, y, w - 2.0 * cell_pad, totals_h);
                 let s = match c {
-                    Col::Name => format!("Total ({})", ps.len()),
+                    Col::Name => format!("Total ({})", ps.len() + hidden as usize),
                     Col::Cpu => format::percent(ps.iter().map(|p| p.cpu).sum::<f32>() * scale),
                     Col::Gpu => format::percent(ps.iter().map(|p| p.gpu).sum::<f32>().min(100.0)),
                     Col::Private => format::bytes(ps.iter().map(|p| p.private).sum()),
@@ -1410,6 +1554,13 @@ impl App {
         if let Some(th) = self.thumb(which) {
             g.fill_round(th, l.sb_w / 2.0 - 1.0, t.scrollbar);
         }
+    }
+
+    /// Where a tree row's ▾ / ▸ goes in the name cell: offset from the cell's
+    /// text start, and width. Deep trees stop indenting so names stay readable.
+    fn tree_glyph(&self, depth: u16) -> (f32, f32) {
+        let em = self.settings.font_size;
+        (depth.min(12) as f32 * em * 0.9, em * 1.1)
     }
 
     /// The scroll thumb of a table, when it has more rows than fit.
@@ -1464,6 +1615,14 @@ impl App {
             g.text(msg, left_r, Font::Small, if *err { t.danger } else { t.ok }, Align::Left);
         } else if let Some(p) = self.selected() {
             let mut s = format!("{}  ·  PID {}  ·  parent {}", p.info.name, p.pid, p.ppid);
+            if let Some((_, TreeInfo { below, total: Some(tot), .. })) = self.selected_tree() {
+                s.push_str(&format!(
+                    "  ·  with {below} below: {} private, {} working set, {}% CPU",
+                    format::bytes(tot.private),
+                    format::bytes(tot.ws),
+                    format::percent(tot.cpu * self.cpu_scale()),
+                ));
+            }
             if let Some(path) = p.info.path() {
                 s.push_str("  ·  ");
                 s.push_str(path);
@@ -1578,6 +1737,7 @@ impl App {
         add("Mouse", "");
         add("Click a header", "sort; click again to reverse");
         add("Right-click a row", "process menu");
+        add("Click ▾ / ▸", "collapse or expand (tree view); a collapsed row shows its totals");
         add("Drag the bar", "between the tables to resize them");
         add("Ctrl+wheel", "font size");
         add("", "");
@@ -2108,6 +2268,44 @@ impl App {
                 self.save_setting("gpu", &gpu.to_string());
                 self.flash(if gpu { "GPU sampling on" } else { "GPU sampling off" }, false);
             }
+            ToggleTree => {
+                self.settings.tree_view = !self.settings.tree_view;
+                let v = self.settings.tree_view.to_string();
+                self.save_setting("tree_view", &v);
+                self.rebuild();
+                for w in [Which::Watch, Which::All] {
+                    let t = self.table_mut(w);
+                    if t.sel.is_some() {
+                        t.reveal();
+                    }
+                }
+                self.flash(if self.settings.tree_view { "Tree view: collapse a process to see its totals" } else { "Flat list" }, false);
+            }
+            Collapse | Expand | ToggleCollapse => self.tree_key(a),
+            CollapseAll | ExpandAll => {
+                if !self.settings.tree_view {
+                    return;
+                }
+                if a == ExpandAll {
+                    self.collapsed.clear();
+                } else if let Some(snap) = &self.snap {
+                    // Every process that has a child.
+                    let procs = &snap.procs;
+                    let ids: Vec<(u32, u32, u64)> = procs.iter().map(|p| (p.pid, p.ppid, p.create_time)).collect();
+                    let f = tree::forest(&ids);
+                    for (i, k) in f.kids.iter().enumerate() {
+                        if !k.is_empty() {
+                            self.collapsed.insert((procs[i].pid, procs[i].create_time));
+                        }
+                    }
+                }
+                self.rebuild();
+                let w = self.active();
+                let t = self.table_mut(w);
+                if t.sel.is_some() {
+                    t.reveal();
+                }
+            }
             ToggleCompact => {
                 self.settings.compact_summary = !self.settings.compact_summary;
                 let v = self.settings.compact_summary.to_string();
@@ -2173,6 +2371,29 @@ impl App {
                 self.flash(format!("Wrote {}", path.display()), false);
             }
             Err(e) => self.flash(format!("Could not write {}: {e}", path.display()), true),
+        }
+    }
+
+    /// Left, Right and Space in the tree view.
+    fn tree_key(&mut self, a: Action) {
+        let Some((p, n)) = self.selected_tree() else { return };
+        let id = (p.pid, p.create_time);
+        let (has_kids, collapsed, depth) = (n.below > 0, n.collapsed, n.depth);
+        let w = self.active();
+        let row = self.table(w).sel_idx;
+        match a {
+            Action::ToggleCollapse if has_kids => self.set_collapsed(id, !collapsed),
+            Action::Collapse if has_kids && !collapsed => self.set_collapsed(id, true),
+            Action::Collapse => {
+                // Up to the parent: the nearest row above that is less deep.
+                let t = self.table(w);
+                if let Some(i) = (0..row).rev().find(|&i| t.tree[i].depth < depth) {
+                    self.select_row(w, i);
+                }
+            }
+            Action::Expand if collapsed => self.set_collapsed(id, false),
+            Action::Expand if has_kids => self.select_row(w, row + 1),
+            _ => {}
         }
     }
 
@@ -2360,7 +2581,22 @@ impl App {
         if let Some((w, row)) = self.row_at(x, y) {
             self.focus = if w == Which::Watch { Focus::Watch } else { Focus::All };
             match row {
-                Some(row) => self.select_row(w, row),
+                Some(row) => {
+                    self.select_row(w, row);
+                    // A click on ▾ / ▸ collapses or expands.
+                    let r = if w == Which::Watch { l.watch } else { l.all };
+                    let cols = self.columns(r.w - l.sb_w);
+                    let name_x = cols.iter().find(|c| c.0 == Col::Name).map(|c| c.1);
+                    if let (Some(n), Some(nx)) = (self.table(w).tree.get(row), name_x)
+                        && n.below > 0
+                    {
+                        let (gx, gw) = self.tree_glyph(n.depth);
+                        let x0 = r.x + nx + 6.0 + gx;
+                        if x >= x0 - 4.0 && x < x0 + gw {
+                            self.tree_key(Action::ToggleCollapse);
+                        }
+                    }
+                }
                 None if y < (if w == Which::Watch { l.watch.y } else { l.all.y }) + l.header_h => {
                     let r = if w == Which::Watch { l.watch } else { l.all };
                     let cols = self.columns(r.w - l.sb_w);

@@ -14,6 +14,7 @@ mod settings;
 mod temps;
 mod textbox;
 mod theme;
+mod tree;
 
 use app::{App, Cursor, WM_APP_SNAPSHOT};
 use windows::Win32::Foundation::*;

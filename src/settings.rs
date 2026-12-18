@@ -41,6 +41,7 @@ pub struct Settings {
     pub show_idle: bool,
     pub heat_bars: bool,
     pub compact_summary: bool,
+    pub tree_view: bool,
     pub hardware_rendering: bool,
     pub history: usize,
     pub fahrenheit: bool,
@@ -65,6 +66,7 @@ impl Default for Settings {
             show_idle: false,
             heat_bars: true,
             compact_summary: false,
+            tree_view: false,
             hardware_rendering: true,
             history: 60,
             fahrenheit: false,
@@ -120,6 +122,7 @@ impl Settings {
             "show_idle" => self.show_idle = b.unwrap_or(self.show_idle),
             "heat_bars" => self.heat_bars = b.unwrap_or(self.heat_bars),
             "compact_summary" => self.compact_summary = b.unwrap_or(self.compact_summary),
+            "tree_view" => self.tree_view = b.unwrap_or(self.tree_view),
             "fahrenheit" => self.fahrenheit = b.unwrap_or(self.fahrenheit),
             "hardware_rendering" => self.hardware_rendering = b.unwrap_or(self.hardware_rendering),
             "history" => {
@@ -192,6 +195,11 @@ impl Settings {
             "Show the summary as one line of text, without graphs (Alt+S toggles).",
             "compact_summary",
             yn(self.compact_summary),
+        );
+        put(
+            "Show the process tables as trees: children under the process that started\nthem. A collapsed process shows the totals of everything under it\n(Ctrl+Shift+T toggles; Left / Right collapse and expand).",
+            "tree_view",
+            yn(self.tree_view),
         );
         put(
             "Draw with the GPU. Uses about a third of the idle CPU of software drawing,\nbut starts about 80 ms slower and uses about 20-35 MB more memory. Set to\nfalse for software drawing. Windows falls back to software drawing on its\nown when no GPU is available. Takes effect on restart.",

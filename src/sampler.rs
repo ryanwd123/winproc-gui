@@ -76,6 +76,23 @@ pub struct Proc {
     pub priority: i32,
 }
 
+impl Proc {
+    /// Adds another process's usage to this one (for a process tree's totals).
+    pub fn add(&mut self, o: &Proc) {
+        self.cpu += o.cpu;
+        self.cpu_time += o.cpu_time;
+        self.private += o.private;
+        self.ws += o.ws;
+        self.ws_private += o.ws_private;
+        self.threads += o.threads;
+        self.handles += o.handles;
+        self.gpu += o.gpu;
+        self.io_read += o.io_read;
+        self.io_write += o.io_write;
+        self.io_other += o.io_other;
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Disk {
     pub active: f32,
